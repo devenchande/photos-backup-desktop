@@ -30,6 +30,13 @@ const els = {
   reuploadFilesButton: document.getElementById('reuploadFilesButton'),
   moreRows: document.getElementById('moreRows'),
   concurrencySelect: document.getElementById('concurrencySelect'),
+  mediaFilterSelect: document.getElementById('mediaFilterSelect'),
+  fromDateToggle: document.getElementById('fromDateToggle'),
+  fromDateInput: document.getElementById('fromDateInput'),
+  dailyLimitSelect: document.getElementById('dailyLimitSelect'),
+  onlyWhileChargingToggle: document.getElementById('onlyWhileChargingToggle'),
+  keepAwakeToggle: document.getElementById('keepAwakeToggle'),
+  dailyUsage: document.getElementById('dailyUsage'),
   summary: document.getElementById('summary'),
   scanNote: document.getElementById('scanNote'),
   uploadList: document.getElementById('uploadList'),
@@ -41,7 +48,12 @@ const els = {
 
 const state = {
   account: { status: 'disconnected' },
-  settings: { folders: [], storageSaver: false, useQuota: false, dateFromFilename: true, albumsFromFolders: true, allowReupload: false, livePhotos: true, concurrency: 2 },
+  settings: {
+    folders: [], storageSaver: false, useQuota: false, dateFromFilename: true, albumsFromFolders: true,
+    allowReupload: false, livePhotos: true, concurrency: 2, mediaFilter: 'all', fromDateEnabled: false,
+    fromDate: null, dailyUploadLimitBytes: 0, onlyWhileCharging: false, keepAwake: true,
+  },
+  uploadedToday: 0,
   snapshot: null,
   filter: 'all',
 };
@@ -61,6 +73,20 @@ const STATUS_LABELS = {
   cancelled: 'Cancelled',
 };
 const ACTIVE = new Set(['hashing', 'checkingDuplicate', 'preparing', 'sending', 'finalizing', 'addingToAlbum']);
+
+// Decimal units, matching the limit choices (1 GB = 1,000,000,000 bytes).
+function formatDecimal(n) {
+  const value = Math.max(0, Number(n) || 0);
+  if (value >= 1e9) return `${+(value / 1e9).toFixed(value >= 10e9 ? 0 : 1)} GB`;
+  if (value >= 1e6) return `${Math.round(value / 1e6)} MB`;
+  if (value >= 1e3) return `${Math.round(value / 1e3)} KB`;
+  return `${Math.round(value)} B`;
+}
+
+const todayKey = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
 
 function formatBytes(n) {
   if (!Number.isFinite(n) || n <= 0) return '0 B';
@@ -119,6 +145,22 @@ function render() {
   }
   els.concurrencySelect.value = String(state.settings.concurrency || 2);
 
+  // What to back up and when
+  els.mediaFilterSelect.value = state.settings.mediaFilter || 'all';
+  els.fromDateToggle.checked = !!state.settings.fromDateEnabled;
+  els.fromDateInput.disabled = !state.settings.fromDateEnabled;
+  els.fromDateInput.max = todayKey();
+  if (document.activeElement !== els.fromDateInput) els.fromDateInput.value = state.settings.fromDate || '';
+  els.dailyLimitSelect.value = String(state.settings.dailyUploadLimitBytes || 0);
+  els.onlyWhileChargingToggle.checked = !!state.settings.onlyWhileCharging;
+  els.keepAwakeToggle.checked = !!state.settings.keepAwake;
+  const limit = Number(state.settings.dailyUploadLimitBytes) || 0;
+  const used = Number(state.uploadedToday) || 0;
+  els.dailyUsage.classList.toggle('hidden', !limit && !used);
+  els.dailyUsage.textContent = limit
+    ? `Uploaded today: ${formatDecimal(used)} of ${formatDecimal(limit)}.`
+    : `Uploaded today: ${formatDecimal(used)}.`;
+
   // Queue controls
   const snapshot = state.snapshot;
   const counts = snapshot?.counts;
@@ -139,6 +181,8 @@ function render() {
   const queueHasWork = !!counts && (counts.active > 0 || counts.waiting > 0);
   if (halted) {
     showNote(`Stopped: ${snapshot.halted} — free up space or reconnect the account, then press Retry failed.`);
+  } else if (snapshot?.waitReason && queueHasWork) {
+    showNote(`${snapshot.waitReason}.`, true);
   } else if (cooling && queueHasWork) {
     showNote(`${snapshot.cooldownReason} (resuming in ${Math.ceil(snapshot.cooldownRemainingMs / 1000)}s).`, true);
   }
@@ -281,7 +325,19 @@ window.photosBackup.on('account-warning', (message) => {
   els.warningBanner.textContent = message;
   els.warningBanner.classList.remove('hidden');
 });
-window.photosBackup.on('queue-snapshot', (snapshot) => { state.snapshot = snapshot; render(); });
+window.photosBackup.on('queue-snapshot', (snapshot) => {
+  // A hold that has just lifted leaves its note behind; clear it.
+  if (state.snapshot?.waitReason && !snapshot.waitReason && els.scanNote.textContent === `${state.snapshot.waitReason}.`) {
+    els.scanNote.classList.add('hidden');
+  }
+  state.snapshot = snapshot;
+  render();
+});
+window.photosBackup.on('daily-usage', ({ uploadedToday }) => {
+  if (uploadedToday === state.uploadedToday) return;
+  state.uploadedToday = uploadedToday;
+  render();
+});
 window.photosBackup.on('scan-started', () => showNote('Scanning folders…', true));
 window.photosBackup.on('scan-finished', ({ count }) => showNote(`Found ${count} media file${count === 1 ? '' : 's'}.`));
 
@@ -319,6 +375,7 @@ function describeAdded(result) {
   if (result.foldersAdded) bits.push(`added ${plural(result.foldersAdded, 'folder')} to back up`);
   if (result.queued) bits.push(`queued ${plural(result.queued, 'file')} to upload`);
   if (result.alreadyDone) bits.push(`${plural(result.alreadyDone, 'file')} already uploaded or queued`);
+  if (result.filtered) bits.push(`${plural(result.filtered, 'file')} left out by your backup filters`);
   if (result.skipped) bits.push(`skipped ${plural(result.skipped, 'item')} that ${result.skipped === 1 ? "isn't a photo or video" : "aren't photos or videos"}`);
   if (!bits.length) return 'Nothing new to add.';
   const text = bits.join('; ');
@@ -352,7 +409,10 @@ async function runBackupFlow(recheck) {
   if (result.released > 0) bits.push(`${result.released} previously failed file${result.released === 1 ? '' : 's'} released for retry`);
   bits.push(result.queued > 0
     ? `queued ${result.queued} of ${result.found} file${result.found === 1 ? '' : 's'}`
-    : 'everything in these folders is already backed up');
+    : result.filtered > 0
+      ? 'nothing new to back up'
+      : 'everything in these folders is already backed up');
+  if (result.filtered > 0) bits.push(`${plural(result.filtered, 'file')} left out by your backup filters`);
   if (result.recheck) bits.unshift('re-checking the cloud — files still present come back as "already backed up"');
   showNote(`${bits.join('; ')}.`, true);
   render();
@@ -403,6 +463,34 @@ els.albumsFromFoldersToggle.onchange = async () => {
   state.settings = await window.photosBackup.updateSettings({ albumsFromFolders: els.albumsFromFoldersToggle.checked });
   render();
 };
+els.mediaFilterSelect.onchange = async () => {
+  state.settings = await window.photosBackup.updateSettings({ mediaFilter: els.mediaFilterSelect.value });
+  render();
+};
+els.fromDateToggle.onchange = async () => {
+  state.settings = await window.photosBackup.updateSettings({ fromDateEnabled: els.fromDateToggle.checked });
+  render();
+};
+// Saved once a full date is entered; a half-typed or cleared field is not
+// sent, and the stored date comes back on blur.
+els.fromDateInput.onchange = async () => {
+  if (!els.fromDateInput.value) return;
+  state.settings = await window.photosBackup.updateSettings({ fromDate: els.fromDateInput.value });
+  render();
+};
+els.fromDateInput.onblur = () => render();
+els.dailyLimitSelect.onchange = async () => {
+  state.settings = await window.photosBackup.updateSettings({ dailyUploadLimitBytes: Number(els.dailyLimitSelect.value) });
+  render();
+};
+els.onlyWhileChargingToggle.onchange = async () => {
+  state.settings = await window.photosBackup.updateSettings({ onlyWhileCharging: els.onlyWhileChargingToggle.checked });
+  render();
+};
+els.keepAwakeToggle.onchange = async () => {
+  state.settings = await window.photosBackup.updateSettings({ keepAwake: els.keepAwakeToggle.checked });
+  render();
+};
 els.concurrencySelect.onchange = async () => {
   state.settings = await window.photosBackup.updateSettings({ concurrency: Number(els.concurrencySelect.value) });
   render();
@@ -422,6 +510,7 @@ for (const chip of els.filters) {
   const initial = await window.photosBackup.getState();
   state.account = initial.account;
   state.settings = { ...state.settings, ...initial.settings };
+  state.uploadedToday = initial.uploadedToday || 0;
   render();
 })();
 

@@ -35,6 +35,19 @@ const DEFAULT_SETTINGS = {
   // video is attached to the still as its motion, as the iOS app does by
   // default (0.3.9). Off, the video uploads as a separate video.
   livePhotos: true,
+  // Media Types (iOS 0.4.1): 'all', 'photos' or 'videos'. Applies to folder
+  // scans and Re-upload a Folder, not to files picked or dropped by hand.
+  mediaFilter: 'all',
+  // Only files from (iOS "Only Back Up After Date"): files dated before this
+  // local day ('YYYY-MM-DD') are left out while fromDateEnabled is on.
+  fromDateEnabled: false,
+  fromDate: null,
+  // Daily upload limit in bytes; 0 is off (iOS 0.4.1).
+  dailyUploadLimitBytes: 0,
+  // Hold new uploads while the computer runs on battery (iOS 0.4.1).
+  onlyWhileCharging: false,
+  // Keep the computer from sleeping while a backup runs.
+  keepAwake: true,
 };
 
 function migrate(data) {

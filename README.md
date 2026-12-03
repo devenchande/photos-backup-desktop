@@ -69,6 +69,35 @@ Also ported from upstream 0.3.6:
   device model / quality code now comes from one source of truth
   (`GPMCClient.commitProfile`).
 
+Ported from upstream 0.4.1, under **What to back up and when**:
+
+- **Back up** (Media Types): photos and videos, photos only, or videos only.
+  A Live Photo counts as a photo, so Photos only keeps its video with it.
+- **Only files from** (Only Back Up After Date): leaves out files dated before
+  a day, judged by the date the upload will carry (the filename's date when
+  Date from filename is on, else the modified time).
+  Both filters apply to Back up now, Re-check backups and Re-upload a Folder,
+  as on iOS; files picked or dropped by hand always upload.
+- **Daily upload limit** (Off, 500 MB to 10 GB): once that much has been sent
+  today, new uploads wait until local midnight. Unlike iOS it counts bytes as
+  they are sent, so a failed upload's data counts too; files Google already
+  has cost nothing.
+- **Only while charging**: on battery, new uploads wait for a charger
+  (`powerMonitor`; also polled each minute, as Linux does not always send the
+  events). Uploads already running finish.
+- **Keep computer awake** (on): the desktop take on the iOS background
+  keep-alive. A `powerSaveBlocker` stops system sleep while uploads run or are
+  about to, and is released when the backup finishes, is paused, stopped or
+  held back. After a wake from sleep, waiting uploads start again.
+
+Not ported from 0.4.1: burst frames and edited-photo originals (in exported
+folders they are already separate files), Back Up Edited Photo Originals,
+Minimum Battery (Electron has no battery level in the main process), Wake on
+Location Change, background refresh and transfer handoff (iOS-only), and
+Export / Import Backup History (the desktop history is keyed by full file
+paths, so an export would list your folders and filenames and would not match
+on another computer).
+
 Not ported from 0.3.6, as iOS-only: Shortcuts automation, MetricKit crash
 collection, background-execution windows and their run history, and the
 staging-storage cleanup screen.
@@ -97,6 +126,7 @@ node test/queue-test.js              # backoff, 429 cooldown, halts, releases, c
 node test/status-test.js             # google.rpc.Status parsing, storageFull, receipts
 node test/diagnostics-test.js        # redaction, event folding/trim, report contents
 node test/preparation-guard-test.js  # crash-loop guard: move-back, skip, retry reset
+node test/filters-and-limits-test.js # media/date filters, daily limit, charging hold, keep-awake
 npx electron test/signin-smoke.js    # real EmbeddedSetup page: sign-in form vs. "not secure" block
 SMOKE_DEVTOOLS=1 npx electron test/signin-smoke.js   # same, with devtools attached
 ```

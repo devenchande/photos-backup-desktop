@@ -27,7 +27,7 @@ contextBridge.exposeInMainWorld('photosBackup', {
   copyDiagnostics: () => ipcRenderer.invoke('copy-diagnostics'),
   openExternal: (url) => ipcRenderer.invoke('open-external', url),
   on: (channel, listener) => {
-    const allowed = ['account-state', 'settings', 'queue-snapshot', 'scan-started', 'scan-finished', 'account-warning'];
+    const allowed = ['account-state', 'settings', 'queue-snapshot', 'scan-started', 'scan-finished', 'account-warning', 'daily-usage'];
     if (!allowed.includes(channel)) return () => {};
     const wrapped = (_event, payload) => listener(payload);
     ipcRenderer.on(channel, wrapped);

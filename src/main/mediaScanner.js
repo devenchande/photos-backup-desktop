@@ -24,6 +24,14 @@ function isMediaFile(name) {
   return IMAGE_EXTENSIONS.has(ext) || VIDEO_EXTENSIONS.has(ext);
 }
 
+function isVideoFile(name) {
+  return VIDEO_EXTENSIONS.has(path.extname(name).toLowerCase());
+}
+
+function isImageFile(name) {
+  return IMAGE_EXTENSIONS.has(path.extname(name).toLowerCase());
+}
+
 function isHidden(name) {
   return name.startsWith('.');
 }
@@ -106,4 +114,4 @@ async function inspectPaths(paths) {
 // For the file picker's filter, without the leading dots.
 const MEDIA_EXTENSIONS = [...IMAGE_EXTENSIONS, ...VIDEO_EXTENSIONS].map((ext) => ext.slice(1));
 
-module.exports = { scanFolders, isMediaFile, inspectPaths, MEDIA_EXTENSIONS };
+module.exports = { scanFolders, isMediaFile, isImageFile, isVideoFile, inspectPaths, MEDIA_EXTENSIONS };

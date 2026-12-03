@@ -223,6 +223,9 @@ function collectFindings({ queue, settings, freeBytes, now = Date.now() }) {
     } else if (info.paused) {
       notes.push('Uploads are paused; press Resume to continue.');
     }
+    if (info.waitReason) {
+      notes.push(`New uploads are on hold: ${info.waitReason}.`);
+    }
     if (info.cooldownRemainingMs > 0) {
       notes.push(`Google's rate limit is cooling down for about ${Math.ceil(info.cooldownRemainingMs / 1000)}s more.`);
     }
@@ -283,6 +286,11 @@ function buildReport({ version, queue, settings, log, now = Date.now() } = {}) {
   field('Albums from folders', settings?.get?.('albumsFromFolders'));
   field('Allow re-upload', settings?.get?.('allowReupload'));
   field('Live Photos', settings?.get?.('livePhotos'));
+  field('Media types', settings?.get?.('mediaFilter'));
+  field('Only files from', settings?.get?.('fromDateEnabled') ? settings?.get?.('fromDate') : 'off');
+  field('Daily upload limit bytes', settings?.get?.('dailyUploadLimitBytes') || 'off');
+  field('Only while charging', settings?.get?.('onlyWhileCharging'));
+  field('Keep awake while backing up', settings?.get?.('keepAwake'));
   field('Commit profile', `device ${profile.model}, quality code ${profile.quality} (${settings?.get?.('storageSaver') ? 'Storage Saver' : 'original'})`);
 
   if (info) {
@@ -294,6 +302,8 @@ function buildReport({ version, queue, settings, log, now = Date.now() } = {}) {
     field('Unfinished', counts.waiting + counts.active);
     field('Maximum concurrency', info.maxConcurrent);
     field('User paused', !!info.paused);
+    field('Holding new uploads', info.waitReason || 'no');
+    field('Uploaded today', info.uploadedTodayBytes == null ? null : formatBytes(info.uploadedTodayBytes));
     field('Halt reason', info.halted ? redact(info.halted) : null);
     field('Files skipped after the app stopped', info.crashGuardSkipped);
     field('Completed source records', info.completedCount);

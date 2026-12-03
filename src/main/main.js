@@ -3,7 +3,7 @@
 // Main process: window lifecycle, account state machine, and the IPC surface
 // the renderer talks to. Mirrors PhotosBackupApp.swift's composition root.
 
-const { app, BrowserWindow, ipcMain, dialog, shell, nativeTheme, clipboard } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, nativeTheme, clipboard, powerMonitor, powerSaveBlocker } = require('electron');
 const path = require('path');
 const { connectAccount } = require('./auth');
 const { CredentialStore } = require('./credentialStore');
@@ -14,11 +14,21 @@ const { UploadQueue, clampConcurrency } = require('./uploadQueue');
 const TokenExchange = require('./tokenExchange');
 const { GPMCClient, GPMCError } = require('./gpmc');
 const { eventLog, buildReport } = require('./diagnostics');
+const { MEDIA_FILTERS, parseFromDate, filtersFrom, byDate, byMediaType } = require('./backupFilters');
+const { DailyUploadTracker, LIMIT_CHOICES, dayKey } = require('./dailyUploadBudget');
+const { chargingReason, shouldKeepAwake } = require('./powerPolicy');
 
 let mainWindow = null;
 let queue = null;
 const credentials = new CredentialStore();
 const settings = new Settings();
+// Bytes uploaded today, across accounts: the limit is about this computer's
+// connection, not about one account (iOS keeps one counter per device too).
+let dailyUploads = null;
+// powerSaveBlocker id while the computer is kept awake for a backup.
+let keepAwakeId = null;
+// Polls the power source while Only while charging is on; see applyPowerPolicy.
+let powerPoll = null;
 
 function send(channel, payload) {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload);
@@ -38,6 +48,50 @@ function emitState() {
 
 function pushSnapshot(snapshot) {
   send('queue-snapshot', snapshot);
+  updateKeepAwake(snapshot);
+  emitUsage();
+}
+
+// Today's upload usage for the window's limit line.
+function emitUsage() {
+  send('daily-usage', { uploadedToday: dailyUploads ? dailyUploads.usedToday() : 0 });
+}
+
+// Keep the system from sleeping while a backup can make progress
+// ('prevent-app-suspension' lets the display turn off). Released the moment
+// the queue is finished, paused, stopped or held back, so the computer can
+// sleep normally.
+function updateKeepAwake(snapshot) {
+  const wanted = !!settings.get('keepAwake') && shouldKeepAwake(snapshot);
+  if (wanted && keepAwakeId === null) {
+    keepAwakeId = powerSaveBlocker.start('prevent-app-suspension');
+    eventLog().record('power', 'Keeping the computer awake while the backup runs');
+  } else if (!wanted && keepAwakeId !== null) {
+    releaseKeepAwake();
+  }
+}
+
+function releaseKeepAwake() {
+  if (keepAwakeId === null) return;
+  if (powerSaveBlocker.isStarted(keepAwakeId)) powerSaveBlocker.stop(keepAwakeId);
+  keepAwakeId = null;
+  eventLog().record('power', 'The computer may sleep again');
+}
+
+// Only while charging (iOS 0.4.1): hold new uploads while on battery.
+// powerMonitor's on-ac / on-battery events are not delivered on every
+// platform (Linux), so while the setting is on the source is also polled.
+function applyPowerPolicy() {
+  const onlyWhileCharging = !!settings.get('onlyWhileCharging');
+  let onBattery = false;
+  try { onBattery = powerMonitor.isOnBatteryPower(); } catch { /* unknown: treat as mains */ }
+  queue?.setWaitReason('power', chargingReason({ onlyWhileCharging, onBattery }));
+  if (onlyWhileCharging && !powerPoll) {
+    powerPoll = setInterval(applyPowerPolicy, 60000);
+  } else if (!onlyWhileCharging && powerPoll) {
+    clearInterval(powerPoll);
+    powerPoll = null;
+  }
 }
 
 async function validateCredential(credential) {
@@ -46,7 +100,8 @@ async function validateCredential(credential) {
 }
 
 function startQueue(credential) {
-  queue = new UploadQueue({ credential, settings, onSnapshot: pushSnapshot });
+  queue = new UploadQueue({ credential, settings, onSnapshot: pushSnapshot, dailyUploads });
+  applyPowerPolicy();
   emitState();
 }
 
@@ -63,9 +118,24 @@ async function runBackup({ recheck = false } = {}) {
   const found = await scanFolders(folders);
   send('scan-finished', { count: found.length });
   eventLog().record('queue', `Scanned the configured folders: ${found.length} media file${found.length === 1 ? '' : 's'} found`);
-  const pending = await withLivePhotos(found.filter((file) => !settings.isCompleted(queue.email, file)));
+  const { files: pending, filtered } = await filteredWithLivePhotos(
+    found.filter((file) => !settings.isCompleted(queue.email, file)));
   const { queued } = await queue.enqueueScan(pending);
-  return { found: found.length, queued, released, recheck };
+  return { found: found.length, queued, released, recheck, filtered };
+}
+
+// Pair Live Photos and apply Media Types and Only files from (iOS 0.4.1) to
+// files found by a folder scan. Returns the files to queue and how many the
+// filters left out.
+async function filteredWithLivePhotos(files) {
+  const filters = filtersFrom(settings);
+  const dated = byDate(files, filters);
+  const typed = byMediaType(await withLivePhotos(dated.kept), filters);
+  const filtered = dated.excluded + typed.excluded;
+  if (filtered) {
+    eventLog().record('queue', `Your backup filters left out ${filtered} file${filtered === 1 ? '' : 's'}`);
+  }
+  return { files: typed.kept, filtered };
 }
 
 // Join Live Photo stills and videos among files about to be queued, when
@@ -141,13 +211,16 @@ async function reuploadFolder() {
   });
   if (picked.canceled || !picked.filePaths.length) return { canceled: true };
   const folder = picked.filePaths[0];
-  const found = await scanFolders([folder]);
-  if (!found.length) return { queued: 0, alreadyDone: 0, skipped: 0 };
+  // Media Types and Only files from apply here as on iOS (0.4.1).
+  const { files, filtered } = await filteredWithLivePhotos(await scanFolders([folder]));
+  const count = files.reduce((sum, file) => sum + (file.motion ? 2 : 1), 0);
+  if (!count) return { queued: 0, alreadyDone: 0, skipped: 0, filtered };
+  const filterNote = filtered ? ` ${fileCount(filtered)} left out by your backup filters.` : '';
   if (!await confirmReupload('Upload this folder again?',
-    `Upload the ${fileCount(found.length)} in “${path.basename(folder)}” again?`,
-    'Every photo and video in this folder and its subfolders is')) return { canceled: true };
-  eventLog().record('reupload', `You chose to re-upload a folder of ${fileCount(found.length)}`);
-  return queue.enqueueChosen(await withLivePhotos(found), { forceUpload: true });
+    `Upload the ${fileCount(count)} in “${path.basename(folder)}” again?${filterNote}`,
+    'Every photo and video in this folder and its subfolders that your backup filters allow is')) return { canceled: true };
+  eventLog().record('reupload', `You chose to re-upload a folder of ${fileCount(count)}`);
+  return { ...(await queue.enqueueChosen(files, { forceUpload: true })), filtered };
 }
 
 // Re-upload Photos…: photos and videos picked one by one. Like Upload
@@ -228,7 +301,11 @@ function createWindow() {
 }
 
 function registerIpc() {
-  ipcMain.handle('get-state', () => ({ account: accountState(), settings: settings.data }));
+  ipcMain.handle('get-state', () => ({
+    account: accountState(),
+    settings: settings.data,
+    uploadedToday: dailyUploads ? dailyUploads.usedToday() : 0,
+  }));
 
   ipcMain.handle('connect-account', async () => {
     let oauthToken;
@@ -285,6 +362,7 @@ function registerIpc() {
   ipcMain.handle('disconnect-account', () => {
     queue?.cancelAll();
     queue = null;
+    releaseKeepAwake();
     credentials.clear();
     eventLog().record('account', 'The Google account was disconnected');
     emitState();
@@ -347,13 +425,29 @@ function registerIpc() {
 
   ipcMain.handle('update-settings', (_event, patch) => {
     const allowed = {};
-    for (const key of ['storageSaver', 'useQuota', 'dateFromFilename', 'albumsFromFolders', 'allowReupload', 'livePhotos', 'autoStart']) {
+    if (!patch || typeof patch !== 'object') return settings.data;
+    for (const key of ['storageSaver', 'useQuota', 'dateFromFilename', 'albumsFromFolders', 'allowReupload', 'livePhotos',
+      'autoStart', 'fromDateEnabled', 'onlyWhileCharging', 'keepAwake']) {
       if (key in patch) allowed[key] = !!patch[key];
     }
     if ('concurrency' in patch) allowed.concurrency = clampConcurrency(patch.concurrency);
+    // Values from the renderer are checked against the allowed choices, never
+    // stored as sent.
+    if (MEDIA_FILTERS.includes(patch.mediaFilter)) allowed.mediaFilter = patch.mediaFilter;
+    if ('fromDate' in patch && parseFromDate(patch.fromDate)) allowed.fromDate = patch.fromDate;
+    if (LIMIT_CHOICES.includes(Number(patch.dailyUploadLimitBytes))) allowed.dailyUploadLimitBytes = Number(patch.dailyUploadLimitBytes);
+    // Turning the date filter on with no date yet starts it at today.
+    if (allowed.fromDateEnabled && !parseFromDate(allowed.fromDate ?? settings.get('fromDate'))) {
+      allowed.fromDate = dayKey(new Date());
+    }
     settings.update(allowed);
     queue?.setMaxConcurrent(settings.get('concurrency'));
+    if ('onlyWhileCharging' in allowed) applyPowerPolicy();
+    // A raised or removed daily limit lets waiting uploads start now.
+    if ('dailyUploadLimitBytes' in allowed) queue?.pump();
+    if ('keepAwake' in allowed && !allowed.keepAwake) releaseKeepAwake();
     emitState();
+    emitUsage();
     return settings.data;
   });
 
@@ -380,6 +474,16 @@ app.disableHardwareAcceleration();
 
 app.whenReady().then(() => {
   eventLog().record('app', `Photos Backup launched (version ${app.getVersion()})`);
+  dailyUploads = new DailyUploadTracker(path.join(app.getPath('userData'), 'daily-uploads.json'));
+  powerMonitor.on('on-ac', applyPowerPolicy);
+  powerMonitor.on('on-battery', applyPowerPolicy);
+  // After sleep, start whatever was waiting; uploads cut off by the sleep
+  // fail their stall watchdog and retry on their own.
+  powerMonitor.on('resume', () => {
+    eventLog().record('power', 'The computer woke from sleep');
+    applyPowerPolicy();
+    queue?.pump();
+  });
   registerIpc();
   createWindow();
   app.on('activate', () => {
@@ -392,6 +496,8 @@ app.whenReady().then(() => {
 // launch, and write the diagnostic log out synchronously.
 app.on('will-quit', () => {
   queue?.clearPreparationMarkers();
+  dailyUploads?.flush();
+  releaseKeepAwake();
   eventLog().flush();
 });
 

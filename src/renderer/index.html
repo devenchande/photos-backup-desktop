@@ -124,6 +124,65 @@
 
       <div class="card">
         <div class="card-head">
+          <h2>What to back up and when</h2>
+        </div>
+        <div class="toggles">
+          <label class="toggle">Back up
+            <select id="mediaFilterSelect" class="field">
+              <option value="all">Photos and videos</option>
+              <option value="photos">Photos only</option>
+              <option value="videos">Videos only</option>
+            </select>
+          </label>
+          <label class="toggle" title="Leave out files dated before this day."><input type="checkbox" id="fromDateToggle"> Only files from</label>
+          <input type="date" id="fromDateInput" class="field" aria-label="Only files from this date">
+          <label class="toggle">Daily upload limit
+            <select id="dailyLimitSelect" class="field">
+              <option value="0">Off</option>
+              <option value="500000000">500 MB</option>
+              <option value="1000000000">1 GB</option>
+              <option value="2000000000">2 GB</option>
+              <option value="5000000000">5 GB</option>
+              <option value="10000000000">10 GB</option>
+            </select>
+          </label>
+          <label class="toggle" title="Wait for a charger before starting uploads on a laptop."><input type="checkbox" id="onlyWhileChargingToggle"> Only while charging</label>
+          <label class="toggle" title="Stop the computer from sleeping while uploads run."><input type="checkbox" id="keepAwakeToggle"> Keep computer awake</label>
+        </div>
+        <p id="dailyUsage" class="muted usage hidden"></p>
+        <details class="help">
+          <summary>What these options do</summary>
+          <ul>
+            <li><strong>Back up:</strong> which files <em>Back up now</em>, <em>Re-check backups</em> and <em>Re-upload a Folder…</em> take from your folders.
+              <ul>
+                <li>A Live Photo counts as a photo: Photos only keeps its video with it.</li>
+                <li>Photos you pick or drop yourself always upload.</li>
+              </ul>
+            </li>
+            <li><strong>Only files from:</strong> leaves out files dated before that day.
+              <ul>
+                <li>The date is the one Google Photos will show: from the filename when <em>Date from filename</em> is on, otherwise the file's modified date.</li>
+              </ul>
+            </li>
+            <li><strong>Daily upload limit:</strong> once this much has been uploaded today, new uploads wait until midnight.
+              <ul>
+                <li>Counts data actually sent; files Google already has cost nothing.</li>
+                <li>Uploads already running finish, so a day can go slightly over.</li>
+              </ul>
+            </li>
+            <li><strong>Only while charging:</strong> on a laptop, new uploads wait while it runs on battery. No effect on a desktop.</li>
+            <li><strong>Keep computer awake:</strong> stops sleep while uploads run or are about to; the screen can still turn off.
+              <ul>
+                <li>Released when the backup finishes, is paused or is waiting for a charger or the next day.</li>
+                <li>Closing a laptop lid may still put it to sleep.</li>
+              </ul>
+            </li>
+          </ul>
+        </details>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
           <h2>Support</h2>
           <button id="copyDiagnosticsButton" class="secondary">Copy Diagnostic Report</button>
         </div>

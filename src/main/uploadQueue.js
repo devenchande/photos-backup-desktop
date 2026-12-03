@@ -16,6 +16,7 @@ const { signature } = require('./settings');
 const { captureDate } = require('./filenameDate');
 const { eventLog } = require('./diagnostics');
 const { PreparationMarkers, InterruptionCounters } = require('./preparationGuard');
+const { limitReason } = require('./dailyUploadBudget');
 
 const DEFAULT_CONCURRENCY = 2;
 const MAX_ATTEMPTS = 3;
@@ -68,7 +69,7 @@ const clampConcurrency = (n) => {
 
 class UploadQueue {
   constructor({ credential, settings, onSnapshot, clientFactory, quotaCooldownMs = QUOTA_COOLDOWN_MS,
-                markers = null, counters = null }) {
+                markers = null, counters = null, dailyUploads = null }) {
     this.clientFactory = clientFactory || ((authData) => new GPMCClient(authData));
     this.client = this.clientFactory(credential.authData);
     this.email = credential.email;
@@ -98,6 +99,49 @@ class UploadQueue {
     // Album creations in flight, by name, so items from one folder running
     // side by side share one new album instead of each making their own.
     this.albumCreations = new Map();
+    // Conditions that hold back new item starts without being an error, by
+    // source: 'power' (Only while charging) and 'dailyLimit'. Uploads already
+    // running finish (iOS setPowerAccess / setDailyLimitAccess).
+    this.waitReasons = new Map();
+    // Counts the bytes sent today for the daily upload limit (iOS 0.4.1).
+    this.dailyUploads = dailyUploads;
+    this.dailyLimitWake = null;
+  }
+
+  // Hold back, or let go, new item starts for one source. `reason` is the
+  // sentence the window shows; null lets uploads start again.
+  setWaitReason(source, reason, { pump = true } = {}) {
+    const current = this.waitReasons.get(source) || null;
+    if (current === (reason || null)) return;
+    if (reason) this.waitReasons.set(source, reason); else this.waitReasons.delete(source);
+    eventLog().record('queue', reason
+      ? `Holding new uploads: ${reason}`
+      : `New uploads may start again (${source === 'power' ? 'on mains power, or Only while charging turned off' : 'daily limit lifted'})`);
+    this.emitSnapshot();
+    if (!reason && pump) this.pump();
+  }
+
+  get waitReason() {
+    return this.waitReasons.values().next().value || null;
+  }
+
+  // Re-read the daily limit against today's usage. Reached, uploads wait and
+  // a timer wakes the queue just after local midnight, when the count resets.
+  refreshDailyLimit() {
+    const limit = Number(this.settings?.get?.('dailyUploadLimitBytes')) || 0;
+    const reason = this.dailyUploads ? limitReason(limit, this.dailyUploads.usedToday()) : null;
+    if (reason && !this.dailyLimitWake) {
+      this.dailyLimitWake = setTimeout(() => {
+        this.dailyLimitWake = null;
+        this.pump();
+      }, this.dailyUploads.msUntilNextDay() + 1000);
+      this.dailyLimitWake.unref?.();
+    } else if (!reason && this.dailyLimitWake) {
+      clearTimeout(this.dailyLimitWake);
+      this.dailyLimitWake = null;
+    }
+    // Called from pump(), which goes on to start uploads itself.
+    this.setWaitReason('dailyLimit', reason, { pump: false });
   }
 
   // Upstream setMaxConcurrent: applying a lower limit lets in-flight work
@@ -315,6 +359,7 @@ class UploadQueue {
         halted: this.haltReason,
         cooldownRemainingMs: this.cooldownUntil > Date.now() ? this.cooldownUntil - Date.now() : 0,
         cooldownReason: this.cooldownUntil > Date.now() ? this.cooldownReason : null,
+        waitReason: this.waitReason,
         limited: this.items.length > SNAPSHOT_ALL_ROWS,
         items: this.snapshotRows().map((item) => ({
           path: item.path,
@@ -361,6 +406,10 @@ class UploadQueue {
   // paused/halted, and any quota cooldown has elapsed.
   pump() {
     if (this.paused || this.cancelRequested || this.haltReason) return;
+    // setWaitReason pumps again when a reason lifts; this one is re-read here
+    // because every finished byte can change it.
+    this.refreshDailyLimit();
+    if (this.waitReasons.size) return;
     if (this.cooldownUntil > Date.now()) {
       // Re-check when the cooldown lifts.
       this.scheduleCooldownWake();
@@ -409,6 +458,7 @@ class UploadQueue {
       : new Date(item.mtimeMs);
     try {
       item.attempts += 1;
+      item.sentMark = 0;
       const result = await this.client.upload(item.path, {
         filename: item.filename,
         modified,
@@ -501,6 +551,7 @@ class UploadQueue {
   // phases, which run on the same row after the still's.
   showPhase(item, phase, prefix = '') {
     if (this.abort.signal.aborted) return;
+    this.countSentBytes(item, phase);
     item.status = phase.phase === 'sending' ? 'sending'
       : phase.phase === 'hashing' ? 'hashing'
       : phase.phase === 'checkingDuplicate' ? 'checkingDuplicate'
@@ -511,6 +562,17 @@ class UploadQueue {
       : null;
     item.detail = prefix ? `${prefix}${detail ? ` · ${detail}` : ''}` : detail;
     this.emitSnapshot();
+  }
+
+  // Add the bytes a send has moved since its last progress report to today's
+  // usage. A new send (the motion after its still, or a retry) starts from
+  // zero again; a phase other than sending ends the current one.
+  countSentBytes(item, phase) {
+    if (phase.phase !== 'sending') { item.sentMark = 0; return; }
+    const sent = Number(phase.sent) || 0;
+    const mark = sent < (item.sentMark || 0) ? 0 : (item.sentMark || 0);
+    if (sent > mark) this.dailyUploads?.record(sent - mark);
+    item.sentMark = sent;
   }
 
   // Attach a Live Photo's motion to its still, which `still` (the still's
@@ -710,6 +772,8 @@ class UploadQueue {
       paused: this.paused,
       cooldownRemainingMs: this.cooldownUntil > Date.now() ? this.cooldownUntil - Date.now() : 0,
       maxConcurrent: this.maxConcurrent,
+      waitReason: this.waitReason,
+      uploadedTodayBytes: this.dailyUploads ? this.dailyUploads.usedToday() : null,
       crashGuardSkipped: this.crashGuardSkipped,
       completedCount,
       recentFailures: this.recentFailures.map((failure) => ({ ...failure })),
